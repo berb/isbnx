@@ -174,11 +174,17 @@ sub _extract_isbn{
 	my $ex_isbn;
 
     my $booktext  = '';
+    my $arg = _safe_path($file);
     if($ext =~ /\.pdf$/i){
-    	$booktext=`pdftotext -f 1 -l 16 "$file" - 2>/dev/null`;
+        my ($pfh, $ptxt) = tempfile(SUFFIX => ".txt");
+        # Exit code is ignored on purpose: pdftotext can fail on a later
+        # page and still have written usable text for the first pages.
+        _run(undef, 'pdftotext', '-f', 1, '-l', 16, $arg, $ptxt);
+        $booktext = read_file($ptxt) if -s $ptxt;
+        unlink "$ptxt" or warn "Could not unlink $ptxt: $!";
     } elsif($ext =~ /\.epub$/i){
         my ($tfh, $tmpfile) = tempfile(SUFFIX => ".txt");        
-        if(system("ebook-convert \"$file\" \"$tmpfile\" 1> /dev/null 2> /dev/null") == 0){
+        if(_run(undef, 'ebook-convert', $arg, $tmpfile) == 0){
             $booktext = read_file($tmpfile);
             unlink "$tmpfile" or warn "Could not unlink $tmpfile: $!";            
         }else{
@@ -227,8 +233,8 @@ sub _update_meta_data{
     my ($tfh, $tmpfile) = tempfile();
     #say $tmpfile;
 
-    if(system("fetch-ebook-metadata --isbn=$isbn --opf >$tmpfile 2> /dev/null") == 0){
-        system("ebook-meta \"$file\" --isbn $isbn --from-opf $tmpfile 1> /dev/null 2> /dev/null");
+    if(_run($tmpfile, 'fetch-ebook-metadata', "--isbn=$isbn", '--opf') == 0){
+        _run(undef, 'ebook-meta', _safe_path($file), '--isbn', $isbn, '--from-opf', $tmpfile);
 		unlink "$tmpfile" or warn "Could not unlink $tmpfile: $!";
         return 1;        
     } else {
@@ -280,4 +286,29 @@ sub _transfer{
     }
     warn "Target '$plain' exists, used '$target' for '$file'.\n" if $target ne $plain;
     return 1;
+}
+
+# Runs @cmd directly, without a shell, so file names are passed to the
+# program unchanged and are never expanded or executed.
+# STDOUT goes to $out (or /dev/null if undef), STDERR goes to /dev/null.
+# Returns the exit status like system().
+sub _run{
+    my ($out, @cmd) = @_;
+    my $pid = fork;
+    return -1 unless defined $pid;
+    if($pid == 0){
+        open(STDOUT, '>', $out // '/dev/null') or exit 127;
+        open(STDERR, '>', '/dev/null')         or exit 127;
+        exec { $cmd[0] } @cmd;    # block form never uses a shell
+        exit 127;
+    }
+    waitpid($pid, 0);
+    return $?;
+}
+
+# Prefixes relative paths that start with "-" with "./", so that external
+# tools do not read a file name such as "-o.pdf" as an option.
+sub _safe_path{
+    my ($file) = @_;
+    return $file =~ m{^-} ? "./$file" : $file;
 }
