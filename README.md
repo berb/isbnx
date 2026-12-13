@@ -17,8 +17,10 @@ isbnx.pl
 	[--write] 
 	[--copy] 
 	[--move] 
+	[--rename] 
 	[--completed-dir <target-dir>] 
 	[--failed-dir <target-dir>] 
+	[--help] 
 	<filename> [filename2 [...]] 
 ```
 
@@ -31,8 +33,9 @@ In addition, the script also allows the following further actions:
   * `--copy` successfully and unsuccessfully resolved book files into different target folders
   * `--move` successfully and unsuccessfully resolved book files into different target folders
   * `--rename`  successfully resolved file in-place 
+  * `--help` (or `-h`) shows the usage and exits
 
-The target folders can be specified via `--completed-dir` and `--failed-dir`. If `--copy` or `--move` is used, the ISBN-13 identifier is used as the target filename for successfully resolved PDFs.
+The target folders can be specified via `--completed-dir` and `--failed-dir`. If `--copy` or `--move` is used, the ISBN-13 identifier is used as the target filename for successfully resolved books. Existing files are never overwritten: if the target name is already taken (e.g. two copies of the same book), a `_dup<N>` suffix is added, such as `978-3-16-148410-0_dup1.pdf`.
 
 ## 🛑 Caution
 
@@ -64,7 +67,7 @@ $ perl isbnx.pl --write *.pdf
 Will replace (overwrite!) the PDF meta data of all matching PDF files by online-fetched data in case the ISBN can be extracted from the PDF.
 
 ```sh
-$ perl isbnx.pl --replace *.epub
+$ perl isbnx.pl --rename *.epub
 ```
 Will rename all matching EPUB files to an ISBN-13-based filename when the ISBN had been resolved.
 

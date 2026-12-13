@@ -1,4 +1,4 @@
-#!/usr/bin/env perl -w
+#!/usr/bin/env perl
 #
 # isbnx.pl 
 #       [--parallel NUMBER_OF_PROCESSES] 
@@ -24,6 +24,8 @@
 #
 # The target folders can be specified via --completed-dir and --failed-dir. 
 # If --copy or --move is used, the ISBN-13 identifier is used as filename.
+# Existing files are never overwritten: if the target name is taken, a
+# "_dup<N>" suffix is added (e.g. 978-3-16-148410-0_dup1.pdf).
 #
 # It is recommended to disable parallelism and set the sleep parameter to 
 # prevent rate limiting penalties when using this script with large batches of
@@ -42,6 +44,8 @@ use File::Path qw(make_path);
 use File::Temp qw(tempfile);
 use File::Spec::Functions qw(catfile);
 use File::Basename;
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+use Cwd qw(abs_path);
 use File::Slurp;
 
 use List::Util qw(max);
@@ -50,8 +54,32 @@ use Business::ISBN;
 
 use Data::Dumper qw(Dumper);
 
-# Die with a usage message if no files were provided.
-die "Usage: $0 file1.pdf [file2.pdf ...]\n" unless @ARGV; #TODO
+# Prints the usage text and exits. Exit code 0 goes to STDOUT (--help),
+# any other exit code goes to STDERR (wrong usage).
+sub _usage{
+    my ($exitcode) = @_;
+    my $fh = $exitcode ? \*STDERR : \*STDOUT;
+    print $fh <<"USAGE";
+Usage: $0 [OPTIONS] <file> [file2 [...]]
+
+Extracts the ISBN-13 from PDF/EPUB files and prints "[ISBN] file" per file.
+
+Options:
+  --parallel N           Run up to N parallel jobs (default: CPU cores - 1)
+  --sleep SECONDS        Wait before fetching online metadata (default: 0)
+  --write                Write online-fetched metadata into resolved files
+  --copy                 Copy files into --completed-dir / --failed-dir
+  --move                 Move files into --completed-dir / --failed-dir
+  --rename               Rename resolved files in place to their ISBN-13
+  --completed-dir DIR    Target folder for resolved files (default: _WITH_ISBN)
+  --failed-dir DIR       Target folder for unresolved files (default: _WITHOUT_ISBN)
+  -h, --help             Show this help and exit
+
+--copy, --move and --rename cannot be combined. Existing files are never
+overwritten: duplicates get a "_dup<N>" suffix.
+USAGE
+    exit $exitcode;
+}
 
 
 my $targetDirWithoutISBN = "_WITHOUT_ISBN";
@@ -62,6 +90,7 @@ my $copyflag = '';
 my $renameflag = '';
 my $sleep = 0;
 my $writemetadataflag = '';
+my $helpflag = '';
 GetOptions ('parallel=i' => \$parallel,
             'completed-dir=s' => \$targetDirWithISBN,
             'failed-dir=s' => \$targetDirWithoutISBN,
@@ -69,7 +98,11 @@ GetOptions ('parallel=i' => \$parallel,
             'move' => \$moveflag,
             'copy' => \$copyflag,
             'rename' => \$renameflag,
-            'write' => \$writemetadataflag);
+            'write' => \$writemetadataflag,
+            'help|h' => \$helpflag) or _usage(2);
+
+_usage(0) if $helpflag;
+_usage(2) unless @ARGV;
 
 if($copyflag && $moveflag){
     die("Cannot combine copy and move flag");
@@ -98,9 +131,9 @@ Books: foreach my $file (@ARGV) {
         warn "Skipping '$file': has not a support file format.\n";
         next Books;
     }
-    my @exts = qw(.pdf .epub);
     $manager->start and next Books;
-    my ($name, $dir, $ext) = fileparse($file, @exts);
+    # Case-insensitive, so that "BOOK.PDF" yields ext ".PDF" and not an empty ext.
+    my ($name, $dir, $ext) = fileparse($file, qr/\.(?i:pdf|epub)/);
     my ($isbn) = _extract_isbn($file, $ext);
     if($isbn){
         say "[$isbn] ".$file;
@@ -114,18 +147,18 @@ Books: foreach my $file (@ARGV) {
             }
         }
         if($moveflag){
-            move($file, File::Spec->catfile($targetDirWithISBN,$isbn.$ext));
+            _transfer('move', $file, $targetDirWithISBN, $isbn, $ext);
         }elsif($copyflag){
-            copy($file, File::Spec->catfile($targetDirWithISBN,$isbn.$ext));
+            _transfer('copy', $file, $targetDirWithISBN, $isbn, $ext);
         }elsif($renameflag){
-            move($file, File::Spec->catfile(dirname($file),$isbn.$ext));
+            _transfer('move', $file, dirname($file), $isbn, $ext);
         }
     } else {
         say "[???-?-?????-???-?] ".$file;
         if($moveflag){
-            move($file, $targetDirWithoutISBN)
+            _transfer('move', $file, $targetDirWithoutISBN, $name, $ext);
         }elsif($copyflag){
-            copy($file, $targetDirWithoutISBN)
+            _transfer('copy', $file, $targetDirWithoutISBN, $name, $ext);
         }
 
     }
@@ -202,4 +235,49 @@ sub _update_meta_data{
 		unlink "$tmpfile" or warn "Could not unlink $tmpfile: $!";
         return 0;
     }
+}
+
+# Reserves a free target path in $dir by creating an empty file there.
+# Tries "$base$ext" first, then "${base}_dup1$ext", "${base}_dup2$ext", ...
+# O_EXCL makes the reservation atomic, so parallel workers that resolve
+# the same ISBN cannot pick the same name.
+sub _reserve_target{
+    my ($dir, $base, $ext) = @_;
+    for(my $n = 0; ; $n++){
+        my $candidate = catfile($dir, $n ? "${base}_dup$n$ext" : "$base$ext");
+        if(sysopen(my $fh, $candidate, O_WRONLY|O_CREAT|O_EXCL)){
+            close $fh;
+            return $candidate;
+        }
+        return undef unless $!{EEXIST};
+    }
+}
+
+# Copies or moves $file to $dir as "$base$ext" without overwriting any
+# existing file. Returns 1 on success, 0 on failure.
+sub _transfer{
+    my ($action, $file, $dir, $base, $ext) = @_;
+    my $plain = catfile($dir, "$base$ext");
+
+    # File already has its target name (e.g. --rename on a second run).
+    if(-e $plain && abs_path($plain) eq abs_path($file)){
+        return 1;
+    }
+
+    my $target = _reserve_target($dir, $base, $ext);
+    unless(defined $target){
+        warn "Could not create a target file for '$file' in '$dir': $!\n";
+        return 0;
+    }
+
+    # Both copy and move replace the empty placeholder file.
+    my $ok = $action eq 'copy' ? copy($file, $target) : move($file, $target);
+    unless($ok){
+        my $err = $!;
+        unlink $target;
+        warn "Could not $action '$file' to '$target': $err\n";
+        return 0;
+    }
+    warn "Target '$plain' exists, used '$target' for '$file'.\n" if $target ne $plain;
+    return 1;
 }
